@@ -135,6 +135,77 @@ def _to_data_uri(path: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(b).decode('utf-8')}"
 
 
+# --- Street View grounding helpers (optional) ---
+def _img_to_data_uri(img: Image.Image, mime: str = "image/jpeg") -> str:
+    buf = BytesIO()
+    fmt = "JPEG" if mime == "image/jpeg" else "PNG"
+    img.save(buf, format=fmt, quality=90)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return f"data:{mime};base64,{b64}"
+
+
+def _streetview_metadata(lat: float, lon: float, api_key: str, radius: int = 250) -> dict:
+    url = "https://maps.googleapis.com/maps/api/streetview/metadata"
+    params = {"location": f"{lat},{lon}", "radius": radius, "source": "outdoor", "key": api_key}
+    r = requests.get(url, params=params, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def _streetview_frame(lat: float, lon: float, heading: int, api_key: str, size: int = 640, fov: int = 90, pitch: int = 0) -> Image.Image:
+    url = "https://maps.googleapis.com/maps/api/streetview"
+    params = {
+        "location": f"{lat},{lon}",
+        "size": f"{size}x{size}",
+        "fov": fov,
+        "pitch": pitch,
+        "heading": heading,
+        "source": "outdoor",
+        "key": api_key,
+    }
+    r = requests.get(url, params=params, timeout=30)
+    r.raise_for_status()
+    return Image.open(BytesIO(r.content)).convert("RGB")
+
+
+def _streetview_sample_context(lat: float, lon: float, api_key: str):
+    md = _streetview_metadata(lat, lon, api_key)
+    if md.get("status") != "OK":
+        raise RuntimeError(md.get("status", "NO_COVERAGE"))
+    plat = md.get("location", {}).get("lat", lat)
+    plon = md.get("location", {}).get("lng", lon)
+    frames = []
+    for h in [0, 90, 180, 270]:
+        try:
+            frames.append(_streetview_frame(plat, plon, h, api_key))
+        except Exception:
+            pass
+    if not frames:
+        raise RuntimeError("NO_FRAMES")
+    return frames, (plat, plon)
+
+
+def _describe_with_vision(images: list[Image.Image]) -> str:
+    try:
+        content = [
+            {"type": "text", "text": (
+                "Summarize the environment seen across these images in ~150 words. "
+                "Cover environment, architecture, road type/markings, signage language scripts, vehicles, vegetation, terrain, weather, and region hints. "
+                "Avoid specific addresses or personally identifiable text."
+            )}
+        ]
+        for im in images[:6]:
+            content.append({"type": "image_url", "image_url": {"url": _img_to_data_uri(im)}})
+        resp = client.chat.completions.create(
+            model=os.getenv("VISION_MODEL", "gpt-4o-mini"),
+            messages=[{"role": "user", "content": content}],
+            temperature=0.4,
+        )
+        return (resp.choices[0].message.content or "").strip()
+    except Exception:
+        return ""
+
+
 PANNELLUM_HTML = """
 <div id=\"pano-wrap\" style=\"width:100%;height:560px;border-radius:12px;overflow:hidden;\">
   <div id=\"panorama\" style=\"width:100%;height:100%;\"></div>
@@ -273,6 +344,15 @@ with st.sidebar:
     st.session_state.style_name = style_name
     st.session_state.style_custom = custom
     st.session_state.style_strength = style_strength
+    st.divider()
+    st.header("Grounding")
+    st.caption("Use nearby street-level photos to inform the panorama")
+    if 'use_streetview' not in st.session_state:
+        st.session_state.use_streetview = False
+    if 'google_maps_api_key' not in st.session_state:
+        st.session_state.google_maps_api_key = os.getenv("GOOGLE_MAPS_API_KEY", "")
+    st.session_state.use_streetview = st.toggle("Use Google Street View grounding", value=st.session_state.use_streetview)
+    st.session_state.google_maps_api_key = st.text_input("Google Maps API Key", value=st.session_state.google_maps_api_key, type="password")
 
 def _compose_style_text() -> str:
     name = st.session_state.get('style_name', 'Photorealistic (default)')
@@ -306,9 +386,31 @@ elif st.session_state.game_state == 'generating':
     st.session_state.actual_location = (lat, lon)
     desc = get_location_description(lat, lon)
     st.session_state.location_desc = desc
+    # Optional Street View grounding to bias to on-road, on-land imagery
+    actual_loc = (lat, lon)
+    context_desc = ""
+    if st.session_state.get('use_streetview') and st.session_state.get('google_maps_api_key'):
+        frames = []
+        tries = 0
+        while tries < 10 and not frames:
+            try:
+                frames, found_loc = _streetview_sample_context(lat, lon, st.session_state.google_maps_api_key)
+                actual_loc = found_loc
+            except Exception:
+                lat, lon = get_random_location()
+            finally:
+                tries += 1
+        if frames:
+            context_desc = _describe_with_vision(frames)
+            desc = get_location_description(actual_loc[0], actual_loc[1])
+            st.session_state.location_desc = desc
+            st.session_state.actual_location = actual_loc
     st.info("Generating a 360° panorama…")
     style_text = _compose_style_text()
-    pano_path, prompt = generate_ai_panorama(lat, lon, desc, style_text=style_text)
+    full_desc = desc if not context_desc else f"{desc}. Visual context: {context_desc}"
+    # Prefer grounded coordinates if available
+    target_lat, target_lon = (actual_loc if 'actual_loc' in locals() else (lat, lon))
+    pano_path, prompt = generate_ai_panorama(target_lat, target_lon, full_desc, style_text=style_text)
     if pano_path:
         st.session_state.panorama_image_path = pano_path
         st.session_state.prompt_used = prompt
